@@ -1,0 +1,236 @@
+// sliprx.nv — the SLIP deframer of RFC 1055, a byte at a time, with no
+// allocation.
+//
+// `[]` THROUGHOUT and `@tier(embedded)` on all of it.  The receiver is a
+// `@value` the caller holds in a `var`.  The caller reads a byte from its
+// UART, hands it to `rx_byte`, and acts on the answer.  There is no
+// buffer to size and nothing to free: the frame is built in the
+// receiver's own fixed buffer, `SLIP_FRAME_MAX` bytes, and the receiver
+// can be called from a receive interrupt.
+//
+// THE RULES, from the C routine `recv_packet` at the end of RFC 1055,
+// which this module follows byte for byte:
+//
+//   - END ends the frame.  An END with nothing received is dropped: it is
+//     the leading END of the next frame, or the end of an empty one, and
+//     no caller wants an empty packet.
+//   - ESC starts an escape.  The byte after it is ESC_END for a payload
+//     END and ESC_ESC for a payload ESC.
+//   - A byte stored is a byte of the payload.
+//
+// ON AN ESCAPE ERROR, an ESC followed by a byte that is neither ESC_END
+// nor ESC_ESC, the RFC's own code says only this: "if 'c' is not one of
+// these two, then we have a protocol violation.  The best bet seems to be
+// to leave the byte alone and just stuff it into the packet."  That is
+// the policy `SLIP_ESC_KEEP`: the ESC is dropped, the next byte is stored
+// as it came, and the frame goes on.  Note what that does with an END
+// that follows an ESC: the reference stores it as data, so the frame does
+// not end there.  A receiver that would rather lose the frame than pass
+// on a corrupt one chooses `SLIP_ESC_DROP`, which is what the Linux
+// driver does: the violation marks the frame bad, an END always ends the
+// frame, and a bad frame is reported as `SLIP_RX_BAD_ESCAPE` and not
+// delivered.  Either way `esc_errors` counts the violations.
+//
+// THE OVERFLOW RULE.  The reference stops storing at the length it was
+// given and returns the first bytes, which is a truncated IP packet with a
+// good length field.  Here a frame longer than `SLIP_FRAME_MAX` is lost as
+// a whole: the bytes past the capacity are counted in `seen` and thrown
+// away, and at the frame's END the answer is `SLIP_RX_OVERFLOW`.  The next
+// frame starts clean.
+//
+// WHEN THE FRAME IS THERE.  An answer of `SLIP_RX_FRAME` means `rx.buf`
+// holds one payload of `rx.buf.len()` bytes.  It stays until the next call
+// of `rx_byte`, which starts the next frame; the caller reads or copies it
+// first.  `rx_take` ends the frame early when the caller has finished
+// with it.
+
+use slipwire
+
+// `rx_byte`: the byte was taken, and nothing is complete.
+pub const SLIP_RX_NONE = 0
+// `rx_byte`: a frame is complete, in `rx.buf`.
+pub const SLIP_RX_FRAME = 1
+// `rx_byte`: a frame longer than `SLIP_FRAME_MAX` ended, and was dropped.
+pub const SLIP_RX_OVERFLOW = 2
+// `rx_byte`: a frame with an escape error ended, and was dropped
+// (`SLIP_ESC_DROP` only).
+pub const SLIP_RX_BAD_ESCAPE = 3
+
+// The policy of RFC 1055's reference code for an escape error: store the
+// byte that followed the ESC as it is.
+pub const SLIP_ESC_KEEP = 0
+// The policy that drops a frame with an escape error.
+pub const SLIP_ESC_DROP = 1
+
+// A deframer: the frame being built and the state of the escape.
+//
+// The fields are readable and are not for writing; the functions of this
+// module are the only writers.
+pub @value
+struct SlipRx
+    // The payload so far, or the payload of the frame just completed.
+    buf: SlipFrame
+    // Whether the last byte was an ESC and the next is its second half.
+    esc: Bool
+    // Whether the frame being built has run past the capacity.
+    over: Bool
+    // Whether the frame being built has an escape error to drop it for.
+    bad: Bool
+    // Whether `buf` holds a completed frame that the next byte replaces.
+    done: Bool
+    // `SLIP_ESC_KEEP` or `SLIP_ESC_DROP`.
+    policy: Int
+    // The payload bytes of the frame being built, including those thrown
+    // away past the capacity.
+    seen: Int
+    // The escape errors seen since the receiver was made, in all frames.
+    esc_errors: Int
+    // The frames delivered since the receiver was made.
+    frames: Int
+    // The frames lost since the receiver was made, to overflow or to an
+    // escape error.
+    dropped: Int
+
+// A deframer with the escape-error policy `policy`: `SLIP_ESC_KEEP`, the
+// RFC's reference behaviour, or `SLIP_ESC_DROP`.  Anything else is taken
+// as `SLIP_ESC_KEEP`.
+//
+// ```novo
+// use sliprx
+//
+// fn main() [io]
+//     let rx = sliprx.rx_new(sliprx.SLIP_ESC_DROP)
+//     println("${rx.policy} ${rx.buf.len()} ${rx.frames}")   // 1 0 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn rx_new(policy: Int) -> SlipRx []
+    var p = SLIP_ESC_KEEP
+    if policy == SLIP_ESC_DROP
+        p = SLIP_ESC_DROP
+    SlipRx { buf: Vec.new(), esc: false, over: false, bad: false, done: false, policy: p,
+             seen: 0, esc_errors: 0, frames: 0, dropped: 0 }
+
+// Forget the frame being built and the escape in progress, as after a
+// framing error on the UART.  The counters stay.
+//
+// ```novo
+// use sliprx
+//
+// fn main() [io]
+//     var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+//     let _ = sliprx.rx_byte(var rx, 0x41)
+//     sliprx.rx_reset(var rx)
+//     println("${rx.buf.len()} ${rx.seen}")   // 0 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn rx_reset(var rx: SlipRx) []
+    rx.buf.clear()
+    rx.esc = false
+    rx.over = false
+    rx.bad = false
+    rx.done = false
+    rx.seen = 0
+
+// End the completed frame now, so that `rx.buf` is empty again before the
+// next byte arrives.  Calling it with no frame complete does nothing.
+//
+// ```novo
+// use sliprx
+//
+// fn main() [io]
+//     var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+//     let _ = sliprx.rx_byte(var rx, 0x41)
+//     let _ = sliprx.rx_byte(var rx, 0xC0)
+//     println("${rx.buf.len()}")   // 1
+//     sliprx.rx_take(var rx)
+//     println("${rx.buf.len()}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn rx_take(var rx: SlipRx) []
+    if rx.done
+        rx_reset(var rx)
+
+// Store payload byte `c` in the frame being built, or count it and throw
+// it away when the frame is full.
+@tier(embedded)
+@no_alloc
+fn store(var rx: SlipRx, c: Int) []
+    rx.seen = rx.seen + 1
+    if rx.buf.len() < SLIP_FRAME_MAX
+        let _ = rx.buf.push(c as u8)
+    else
+        rx.over = true
+
+// The frame ends: answer how it ended and leave the receiver ready for
+// the next one, with the buffer kept only for a delivered frame.
+@tier(embedded)
+@no_alloc
+fn finish(var rx: SlipRx) -> Int []
+    let started = rx.seen > 0 or rx.bad
+    if not started
+        return SLIP_RX_NONE
+    var event = SLIP_RX_FRAME
+    if rx.over
+        event = SLIP_RX_OVERFLOW
+    elif rx.bad
+        event = SLIP_RX_BAD_ESCAPE
+    if event == SLIP_RX_FRAME
+        rx.frames = rx.frames + 1
+        rx.done = true
+        rx.seen = 0
+        return event
+    rx.dropped = rx.dropped + 1
+    rx_reset(var rx)
+    event
+
+// Give the deframer one byte from the wire and answer what it completed:
+// `SLIP_RX_NONE`, `SLIP_RX_FRAME`, `SLIP_RX_OVERFLOW` or
+// `SLIP_RX_BAD_ESCAPE`.
+//
+// Only the low eight bits of `b` are read.  After `SLIP_RX_FRAME`, `rx.buf`
+// holds the payload until the next call.
+//
+// ```novo
+// use sliprx
+//
+// fn main() [io]
+//     var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+//     var last = 0
+//     // C0 01 DB DC 02 C0: a leading END, then the payload 01 C0 02.
+//     for b in [0xC0, 0x01, 0xDB, 0xDC, 0x02, 0xC0]
+//         last = sliprx.rx_byte(var rx, b)
+//     println("${last} ${rx.buf.len()} ${rx.buf[1]}")   // 1 3 192
+// ```
+pub @tier(embedded)
+@no_alloc
+fn rx_byte(var rx: SlipRx, b: Int) -> Int []
+    if rx.done
+        rx_reset(var rx)
+    let c = b & 0xFF
+    if rx.esc
+        if c == SLIP_END and rx.policy == SLIP_ESC_DROP
+            rx.esc_errors = rx.esc_errors + 1
+            rx.bad = true
+            return finish(var rx)
+        rx.esc = false
+        if c == SLIP_ESC_END
+            store(var rx, SLIP_END)
+        elif c == SLIP_ESC_ESC
+            store(var rx, SLIP_ESC)
+        else
+            rx.esc_errors = rx.esc_errors + 1
+            if rx.policy == SLIP_ESC_DROP
+                rx.bad = true
+            else
+                store(var rx, c)
+        return SLIP_RX_NONE
+    if c == SLIP_END
+        return finish(var rx)
+    if c == SLIP_ESC
+        rx.esc = true
+        return SLIP_RX_NONE
+    store(var rx, c)
+    SLIP_RX_NONE

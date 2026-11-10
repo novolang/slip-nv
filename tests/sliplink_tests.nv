@@ -1,0 +1,154 @@
+// sliplink_tests.nv — the two ends of a link against each other.
+//
+// The sender is `slipwire.encode` and the receiver is `sliprx.rx_byte`.
+// A payload that goes in must come out unchanged, whatever it holds:
+// the property RFC 1055 exists to give.  The payloads are generated from
+// a fixed seed, so a failure is the same on every run, and they are
+// weighted toward END and ESC, the two values that need escaping.
+
+use std.list
+use std.test
+use sliprx
+use slipwire
+
+// The next number of a small generator.
+fn next(s: Int) -> Int
+    (s * 1103515245 + 12345) & 0x7FFFFFFF
+
+// A payload of `n` bytes, a third of them END or ESC.
+fn payload(s0: Int, n: Int) -> slipwire.SlipFrame
+    var f: slipwire.SlipFrame = Vec.new()
+    var s = s0
+    for _i in 0..n
+        s = next(s)
+        let k = (s >> 8) % 6
+        if k == 0
+            let _ = f.push(0xC0)
+        elif k == 1
+            let _ = f.push(0xDB)
+        else
+            let _ = f.push(((s >> 12) & 0xFF) as u8)
+    f
+
+// Send `f` and receive it with a receiver of policy `policy`; answer
+// whether it came back the same, and whether the last event was a frame.
+fn goes_round(var f: slipwire.SlipFrame, lead: Bool, policy: Int) -> Bool
+    var w: slipwire.SlipWire = Vec.new()
+    if not slipwire.encode(var f, var w, lead)
+        return false
+    var rx = sliprx.rx_new(policy)
+    var last = sliprx.SLIP_RX_NONE
+    var frames = 0
+    for i in 0..w.len()
+        last = sliprx.rx_byte(var rx, w[i] as Int)
+        if last == sliprx.SLIP_RX_FRAME
+            frames = frames + 1
+    if f.len() == 0
+        return frames == 0 and rx.buf.len() == 0
+    if frames != 1 or rx.buf.len() != f.len()
+        return false
+    for j in 0..f.len()
+        if rx.buf[j] != f[j]
+            return false
+    true
+
+@test
+fn test_random_payloads_come_back_unchanged_with_a_leading_end() [io]
+    var s = 3
+    for round in 0..300
+        s = next(s)
+        var f = payload(s, (s >> 6) % 80)
+        test.case("payload ${round}")
+        test.assert_eq(goes_round(var f, true, sliprx.SLIP_ESC_KEEP), true)
+
+@test
+fn test_random_payloads_come_back_unchanged_without_it() [io]
+    var s = 5
+    for round in 0..300
+        s = next(s)
+        var f = payload(s, (s >> 6) % 80)
+        test.case("payload ${round}")
+        test.assert_eq(goes_round(var f, false, sliprx.SLIP_ESC_DROP), true)
+
+@test
+fn test_payloads_of_every_edge_length_come_back() [io]
+    for n in [1, 2, 253, 254, 255, 500, 1005, 1006]
+        var f = payload(n * 31, n)
+        test.case("length ${n}")
+        test.assert_eq(goes_round(var f, true, sliprx.SLIP_ESC_KEEP), true)
+
+@test
+fn test_every_byte_value_comes_back() [io]
+    var f: slipwire.SlipFrame = Vec.new()
+    for b in 0..256
+        let _ = f.push(b as u8)
+    test.assert_eq(goes_round(var f, true, sliprx.SLIP_ESC_DROP), true)
+
+@test
+fn test_a_payload_of_nothing_but_end_and_esc_comes_back() [io]
+    var f: slipwire.SlipFrame = Vec.new()
+    for i in 0..400
+        if i % 3 == 0
+            let _ = f.push(0xDB)
+        else
+            let _ = f.push(0xC0)
+    test.assert_eq(goes_round(var f, true, sliprx.SLIP_ESC_KEEP), true)
+
+@test
+fn test_an_empty_payload_comes_back_as_no_frame() [io]
+    var f: slipwire.SlipFrame = Vec.new()
+    test.assert_eq(goes_round(var f, true, sliprx.SLIP_ESC_KEEP), true)
+
+@test
+fn test_a_corrupted_wire_does_not_come_back_the_same() [io]
+    // The check the other tests rely on can fail: one wire byte changed
+    // changes the payload that comes out.
+    var f = payload(1, 10)
+    var w: slipwire.SlipWire = Vec.new()
+    test.assert_eq(slipwire.encode(var f, var w, true), true)
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    let before = w[2] as Int
+    w[2] = ((before + 1) & 0xFF) as u8
+    var same = true
+    for i in 0..w.len()
+        let _ = sliprx.rx_byte(var rx, w[i] as Int)
+    for j in 0..f.len()
+        if j < rx.buf.len() and rx.buf[j] != f[j]
+            same = false
+    test.assert_eq(same, false)
+
+@test
+fn test_a_stream_of_frames_in_one_buffer_is_delivered_in_order() [io]
+    var w: slipwire.SlipWire = Vec.new()
+    var a = payload(21, 9)
+    var b = payload(22, 0)
+    var c = payload(23, 17)
+    test.assert_eq(slipwire.encode(var a, var w, true), true)
+    test.assert_eq(slipwire.encode(var b, var w, true), true)
+    test.assert_eq(slipwire.encode(var c, var w, false), true)
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    var lens: [Int] = []
+    for i in 0..w.len()
+        if sliprx.rx_byte(var rx, w[i] as Int) == sliprx.SLIP_RX_FRAME
+            list.push(lens, rx.buf.len())
+    // The empty payload encodes as END END, which the receiver treats as
+    // nothing at all.
+    test.assert_eq(lens, [9, 17])
+    test.assert_eq(rx.frames, 2)
+
+@test
+fn test_a_byte_at_a_time_sender_matches_encode() [io]
+    // The UART path: head_byte and then tail_byte for each payload byte.
+    var f = payload(99, 64)
+    var w: slipwire.SlipWire = Vec.new()
+    test.assert_eq(slipwire.encode(var f, var w, true), true)
+    var by_hand: [Int] = [0xC0]
+    for i in 0..f.len()
+        let b = f[i] as Int
+        list.push(by_hand, slipwire.head_byte(b))
+        if slipwire.tail_byte(b) >= 0
+            list.push(by_hand, slipwire.tail_byte(b))
+    list.push(by_hand, 0xC0)
+    test.assert_eq(list.len(by_hand), w.len())
+    for k in 0..w.len()
+        test.assert_eq(w[k] as Int, by_hand[k])

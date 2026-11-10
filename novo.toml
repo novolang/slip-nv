@@ -1,0 +1,22 @@
+[package]
+name        = "slip-nv"
+version     = "0.1.0"
+description = "SLIP framing for novo-lang, RFC 1055: a payload written into a caller's buffer with END and ESC escaped, and a deframer that takes one byte at a time into a fixed buffer, with the escape-error behaviour of the RFC's reference code and a stated rule for a frame that does not fit. No allocation and no UART of its own."
+license     = "Apache-2.0"
+stability   = "experimental"
+category    = "networking"
+layer       = "core"
+tags        = ["slip", "rfc1055", "framing", "serial", "uart", "ip", "embedded", "sans-io", "no-alloc"]
+repository  = "https://github.com/novolang/slip-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.24.0"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "SLIP framing for an IP link over a UART, without a heap"
+
+[dependencies]
+# None.  A frame is bytes in a buffer the caller owns, and the receiver's
+# state is a few integers; nothing here needs another package.

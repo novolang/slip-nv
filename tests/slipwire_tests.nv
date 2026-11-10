@@ -1,0 +1,198 @@
+// slipwire_tests.nv — the frame, byte for byte.
+//
+// The expected bytes are derived from RFC 1055 by hand.  The four values
+// are END = 0xC0 (192), ESC = 0xDB (219), ESC_END = 0xDC (220) and
+// ESC_ESC = 0xDD (221).  A payload byte of 0xC0 goes out as DB DC, a
+// payload byte of 0xDB goes out as DB DD, and every other byte goes out
+// as it is.  So the payload
+//
+//     01 C0 02 DB 03
+//
+// is, on the wire with the leading END the RFC suggests,
+//
+//     C0 | 01 | DB DC | 02 | DB DD | 03 | C0
+//
+// which is nine bytes, and eight without the leading END.  The last
+// section runs the RFC's own `send_packet` routine, written out below in
+// this file's language, against `encode` for a thousand payloads.
+
+use std.list
+use std.test
+use slipwire
+
+// A payload from a list of byte values.
+fn frame_of(xs: [Int]) -> slipwire.SlipFrame
+    var f: slipwire.SlipFrame = Vec.new()
+    for x in xs
+        let _ = f.push(x as u8)
+    f
+
+// The bytes of a wire buffer as a list.
+fn list_of(var w: slipwire.SlipWire) -> [Int]
+    var out: [Int] = []
+    for i in 0..w.len()
+        list.push(out, w[i] as Int)
+    out
+
+// The wire bytes of one frame.
+fn wire_of(xs: [Int], lead: Bool) -> [Int]
+    var f = frame_of(xs)
+    var w: slipwire.SlipWire = Vec.new()
+    let _ = slipwire.encode(var f, var w, lead)
+    list_of(var w)
+
+@test
+fn test_the_four_values_are_those_of_the_rfc() [io]
+    test.assert_eq(slipwire.SLIP_END, 192)
+    test.assert_eq(slipwire.SLIP_ESC, 219)
+    test.assert_eq(slipwire.SLIP_ESC_END, 220)
+    test.assert_eq(slipwire.SLIP_ESC_ESC, 221)
+    test.assert_eq(slipwire.SLIP_FRAME_MAX, 1006)
+    test.assert_eq(slipwire.SLIP_WIRE_MAX, 2 * 1006 + 2)
+
+@test
+fn test_head_and_tail_of_every_byte() [io]
+    for b in 0..256
+        if b == 0xC0
+            test.assert_eq(slipwire.head_byte(b), 0xDB)
+            test.assert_eq(slipwire.tail_byte(b), 0xDC)
+        elif b == 0xDB
+            test.assert_eq(slipwire.head_byte(b), 0xDB)
+            test.assert_eq(slipwire.tail_byte(b), 0xDD)
+        else
+            test.assert_eq(slipwire.head_byte(b), b)
+            test.assert_eq(slipwire.tail_byte(b), -1)
+
+@test
+fn test_head_and_tail_read_only_the_low_byte() [io]
+    test.assert_eq(slipwire.head_byte(0x1C0), 0xDB)
+    test.assert_eq(slipwire.tail_byte(0x1C0), 0xDC)
+    test.assert_eq(slipwire.head_byte(0x141), 0x41)
+    test.assert_eq(slipwire.tail_byte(0x141), -1)
+
+@test
+fn test_the_worked_example_with_the_leading_end() [io]
+    let got = wire_of([0x01, 0xC0, 0x02, 0xDB, 0x03], true)
+    test.assert_eq(got, [0xC0, 0x01, 0xDB, 0xDC, 0x02, 0xDB, 0xDD, 0x03, 0xC0])
+
+@test
+fn test_the_worked_example_without_the_leading_end() [io]
+    let got = wire_of([0x01, 0xC0, 0x02, 0xDB, 0x03], false)
+    test.assert_eq(got, [0x01, 0xDB, 0xDC, 0x02, 0xDB, 0xDD, 0x03, 0xC0])
+
+@test
+fn test_wire_len_counts_the_escapes_and_the_ends() [io]
+    var f = frame_of([0x01, 0xC0, 0x02, 0xDB, 0x03])
+    test.assert_eq(slipwire.wire_len(var f, false), 8)
+    test.assert_eq(slipwire.wire_len(var f, true), 9)
+    var e = frame_of([])
+    test.assert_eq(slipwire.wire_len(var e, false), 1)
+    test.assert_eq(slipwire.wire_len(var e, true), 2)
+
+@test
+fn test_an_empty_payload_is_one_end_or_two() [io]
+    test.assert_eq(wire_of([], false), [0xC0])
+    test.assert_eq(wire_of([], true), [0xC0, 0xC0])
+
+@test
+fn test_a_payload_that_is_all_end_doubles() [io]
+    test.assert_eq(wire_of([0xC0, 0xC0], false), [0xDB, 0xDC, 0xDB, 0xDC, 0xC0])
+
+@test
+fn test_a_payload_that_is_all_esc_doubles() [io]
+    test.assert_eq(wire_of([0xDB], true), [0xC0, 0xDB, 0xDD, 0xC0])
+
+@test
+fn test_the_escape_values_in_a_payload_are_not_escaped_again() [io]
+    // DC and DD are ordinary payload bytes outside an escape.
+    test.assert_eq(wire_of([0xDC, 0xDD], false), [0xDC, 0xDD, 0xC0])
+
+@test
+fn test_frames_are_appended_to_the_same_buffer() [io]
+    var a = frame_of([0x41])
+    var b = frame_of([0xC0])
+    var w: slipwire.SlipWire = Vec.new()
+    test.assert_eq(slipwire.encode(var a, var w, true), true)
+    test.assert_eq(slipwire.encode(var b, var w, false), true)
+    test.assert_eq(list_of(var w), [0xC0, 0x41, 0xC0, 0xDB, 0xDC, 0xC0])
+
+@test
+fn test_the_longest_frame_fits_the_wire_buffer_exactly() [io]
+    var f: slipwire.SlipFrame = Vec.new()
+    for _i in 0..slipwire.SLIP_FRAME_MAX
+        let _ = f.push(0xC0)
+    test.assert_eq(slipwire.wire_len(var f, true), slipwire.SLIP_WIRE_MAX)
+    var w: slipwire.SlipWire = Vec.new()
+    test.assert_eq(slipwire.encode(var f, var w, true), true)
+    test.assert_eq(w.len(), slipwire.SLIP_WIRE_MAX)
+    test.assert_eq(w[0], 0xC0)
+    test.assert_eq(w[slipwire.SLIP_WIRE_MAX - 1], 0xC0)
+
+@test
+fn test_a_frame_that_does_not_fit_leaves_the_buffer_alone() [io]
+    var f = frame_of([0x01, 0x02, 0x03])
+    var w: slipwire.SlipWire = Vec.new()
+    for _i in 0..slipwire.SLIP_WIRE_MAX - 3
+        let _ = w.push(0x55)
+    test.assert_eq(w.len(), slipwire.SLIP_WIRE_MAX - 3)
+    // Four bytes are needed, three are free.
+    test.assert_eq(slipwire.encode(var f, var w, false), false)
+    test.assert_eq(w.len(), slipwire.SLIP_WIRE_MAX - 3)
+    test.assert_eq(w[slipwire.SLIP_WIRE_MAX - 4], 0x55)
+    // With the leading END dropped from the count it fits exactly: 3 + 1.
+    var g = frame_of([0x01, 0x02])
+    test.assert_eq(slipwire.encode(var g, var w, false), true)
+    test.assert_eq(w.len(), slipwire.SLIP_WIRE_MAX)
+
+@test
+fn test_the_lead_end_counts_toward_the_fit() [io]
+    var f = frame_of([0x01, 0x02])
+    var w: slipwire.SlipWire = Vec.new()
+    for _i in 0..slipwire.SLIP_WIRE_MAX - 3
+        let _ = w.push(0x55)
+    test.assert_eq(slipwire.encode(var f, var w, true), false)
+    test.assert_eq(slipwire.encode(var f, var w, false), true)
+
+// ── The RFC's send_packet ───────────────────────────────────────────
+
+// RFC 1055's `send_packet`, as the RFC writes it: send END, then each
+// byte, with END and ESC replaced by their two-byte forms, then END.
+fn rfc_send_packet(xs: [Int]) -> [Int]
+    var out: [Int] = []
+    list.push(out, 0xC0)
+    for c in xs
+        if c == 0xC0
+            list.push(out, 0xDB)
+            list.push(out, 0xDC)
+        elif c == 0xDB
+            list.push(out, 0xDB)
+            list.push(out, 0xDD)
+        else
+            list.push(out, c)
+    list.push(out, 0xC0)
+    out
+
+// The next number of a small generator, so that the payloads are
+// the same on every run.
+fn next(s: Int) -> Int
+    (s * 1103515245 + 12345) & 0x7FFFFFFF
+
+@test
+fn test_encode_agrees_with_the_rfc_send_packet() [io]
+    var s = 7
+    for round in 0..1000
+        s = next(s)
+        let n = (s >> 8) % 40
+        var xs: [Int] = []
+        for _i in 0..n
+            s = next(s)
+            // A third of the bytes are END or ESC, the rest anything.
+            let k = (s >> 8) % 6
+            if k == 0
+                list.push(xs, 0xC0)
+            elif k == 1
+                list.push(xs, 0xDB)
+            else
+                list.push(xs, (s >> 12) & 0xFF)
+        test.case("payload ${round}")
+        test.assert_eq(wire_of(xs, true), rfc_send_packet(xs))

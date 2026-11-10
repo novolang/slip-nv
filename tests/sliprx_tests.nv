@@ -1,0 +1,350 @@
+// sliprx_tests.nv — the deframer, a byte at a time.
+//
+// Every stream is derived from RFC 1055 by hand: END is 0xC0, ESC is
+// 0xDB, and after an ESC the byte 0xDC stands for END and 0xDD for ESC.
+//
+//     C0 01 DB DC 02 DB DD C0      is the payload 01 C0 02 DB
+//
+// The escape-error cases follow the RFC's `recv_packet`, whose comment
+// says that for an ESC followed by any other byte "the best bet seems to
+// be to leave the byte alone and just stuff it into the packet".  The
+// ESC is dropped and the byte is stored, END included, so
+//
+//     01 DB 41 02 C0               is the payload 01 41 02
+//     01 DB C0 02 C0               is the payload 01 C0 02
+//
+// where in the second the END after the ESC is data and the frame ends at
+// the last byte.  The last section runs the RFC's `recv_packet` on random
+// streams and compares the frames.
+
+use std.list
+use std.test
+use sliprx
+use slipwire
+
+// The frames a receiver delivers for a stream, each as a list, with the
+// events other than NONE and FRAME written after them as -event, so that
+// a test can see both.
+fn run(var rx: sliprx.SlipRx, stream: [Int]) -> [[Int]]
+    var out: [[Int]] = []
+    for b in stream
+        let ev = sliprx.rx_byte(var rx, b)
+        if ev == sliprx.SLIP_RX_FRAME
+            list.push(out, frame_list(var rx))
+        elif ev != sliprx.SLIP_RX_NONE
+            list.push(out, [0 - ev])
+    out
+
+// The payload in the receiver's buffer, as a list.
+fn frame_list(var rx: sliprx.SlipRx) -> [Int]
+    var xs: [Int] = []
+    for i in 0..rx.buf.len()
+        list.push(xs, rx.buf[i] as Int)
+    xs
+
+@test
+fn test_the_worked_example() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    test.assert_eq(run(var rx, [0xC0, 0x01, 0xDB, 0xDC, 0x02, 0xDB, 0xDD, 0xC0]),
+                   [[0x01, 0xC0, 0x02, 0xDB]])
+    test.assert_eq(rx.frames, 1)
+    test.assert_eq(rx.dropped, 0)
+    test.assert_eq(rx.esc_errors, 0)
+
+@test
+fn test_a_stream_of_frames_with_and_without_the_leading_end() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    // A frame with a leading END, one without (its END is the previous
+    // frame's), a doubled END, then a one-byte frame.
+    let got = run(var rx, [0xC0, 0x41, 0x42, 0xC0, 0x43, 0xC0, 0xC0, 0xC0, 0x44, 0xC0])
+    test.assert_eq(got, [[0x41, 0x42], [0x43], [0x44]])
+    test.assert_eq(rx.frames, 3)
+
+@test
+fn test_ends_with_nothing_between_them_deliver_nothing() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    test.assert_eq(run(var rx, [0xC0, 0xC0, 0xC0, 0xC0]), [])
+    test.assert_eq(rx.frames, 0)
+    test.assert_eq(rx.dropped, 0)
+
+@test
+fn test_a_frame_is_complete_at_the_end_byte_and_not_before() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    test.assert_eq(sliprx.rx_byte(var rx, 0x41), sliprx.SLIP_RX_NONE)
+    test.assert_eq(sliprx.rx_byte(var rx, 0x42), sliprx.SLIP_RX_NONE)
+    test.assert_eq(rx.buf.len(), 2)
+    test.assert_eq(sliprx.rx_byte(var rx, 0xC0), sliprx.SLIP_RX_FRAME)
+    test.assert_eq(rx.buf.len(), 2)
+
+@test
+fn test_the_frame_stays_until_the_next_byte() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    test.assert_eq(sliprx.rx_byte(var rx, 0x41), sliprx.SLIP_RX_NONE)
+    test.assert_eq(sliprx.rx_byte(var rx, 0xC0), sliprx.SLIP_RX_FRAME)
+    test.assert_eq(rx.buf[0], 0x41)
+    test.assert_eq(sliprx.rx_byte(var rx, 0x55), sliprx.SLIP_RX_NONE)
+    test.assert_eq(rx.buf.len(), 1)
+    test.assert_eq(rx.buf[0], 0x55)
+
+@test
+fn test_rx_take_ends_the_frame_early() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    let _ = sliprx.rx_byte(var rx, 0x41)
+    // No frame is complete: take does nothing.
+    sliprx.rx_take(var rx)
+    test.assert_eq(rx.buf.len(), 1)
+    test.assert_eq(sliprx.rx_byte(var rx, 0xC0), sliprx.SLIP_RX_FRAME)
+    sliprx.rx_take(var rx)
+    test.assert_eq(rx.buf.len(), 0)
+    test.assert_eq(rx.frames, 1)
+
+@test
+fn test_rx_reset_forgets_a_frame_and_an_escape_in_progress() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    let _ = sliprx.rx_byte(var rx, 0x41)
+    let _ = sliprx.rx_byte(var rx, 0xDB)
+    test.assert_eq(rx.esc, true)
+    sliprx.rx_reset(var rx)
+    test.assert_eq(rx.esc, false)
+    test.assert_eq(rx.buf.len(), 0)
+    test.assert_eq(rx.seen, 0)
+    // The byte after the reset is not read as the half of an escape.
+    test.assert_eq(run(var rx, [0xDC, 0xC0]), [[0xDC]])
+
+@test
+fn test_rx_reset_keeps_the_counters() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    let _ = run(var rx, [0x41, 0xC0, 0x42, 0xDB, 0x43, 0xC0])
+    test.assert_eq(rx.frames, 2)
+    test.assert_eq(rx.esc_errors, 1)
+    sliprx.rx_reset(var rx)
+    test.assert_eq(rx.frames, 2)
+    test.assert_eq(rx.esc_errors, 1)
+
+@test
+fn test_only_the_low_eight_bits_of_a_byte_are_read() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    test.assert_eq(run(var rx, [0x1C0 + 0, 0x141, 0x2C0]), [[0x41]])
+
+@test
+fn test_an_unknown_policy_is_the_reference_policy() [io]
+    test.assert_eq(sliprx.rx_new(7).policy, sliprx.SLIP_ESC_KEEP)
+    test.assert_eq(sliprx.rx_new(-1).policy, sliprx.SLIP_ESC_KEEP)
+    test.assert_eq(sliprx.rx_new(sliprx.SLIP_ESC_DROP).policy, sliprx.SLIP_ESC_DROP)
+
+// ── An escape error under the policy of the RFC's reference code ───
+
+@test
+fn test_keep_stores_the_byte_after_a_stray_esc() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    test.assert_eq(run(var rx, [0x01, 0xDB, 0x41, 0x02, 0xC0]), [[0x01, 0x41, 0x02]])
+    test.assert_eq(rx.esc_errors, 1)
+    test.assert_eq(rx.dropped, 0)
+
+@test
+fn test_keep_stores_an_end_after_an_esc_as_data() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    // The END after the ESC is stored, so the frame is not over until the
+    // last byte.
+    test.assert_eq(run(var rx, [0x01, 0xDB, 0xC0, 0x02, 0xC0]), [[0x01, 0xC0, 0x02]])
+    test.assert_eq(rx.esc_errors, 1)
+
+@test
+fn test_keep_stores_a_second_esc_as_what_it_is() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    // ESC ESC: the second ESC is neither ESC_END nor ESC_ESC, so it is
+    // stored as a byte of the payload, and the escape is over.
+    test.assert_eq(run(var rx, [0xDB, 0xDB, 0x41, 0xC0]), [[0xDB, 0x41]])
+    test.assert_eq(rx.esc_errors, 1)
+
+@test
+fn test_keep_counts_every_violation() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    let _ = run(var rx, [0xDB, 0x00, 0xDB, 0x01, 0xDB, 0xDC, 0xC0])
+    test.assert_eq(rx.esc_errors, 2)
+
+// ── An escape error under the policy that drops the frame ──────────
+
+@test
+fn test_drop_loses_a_frame_with_a_stray_esc() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_DROP)
+    let got = run(var rx, [0x01, 0xDB, 0x41, 0x02, 0xC0])
+    test.assert_eq(got, [[0 - sliprx.SLIP_RX_BAD_ESCAPE]])
+    test.assert_eq(rx.frames, 0)
+    test.assert_eq(rx.dropped, 1)
+    test.assert_eq(rx.esc_errors, 1)
+    test.assert_eq(rx.buf.len(), 0)
+
+@test
+fn test_drop_ends_the_frame_at_an_end_that_follows_an_esc() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_DROP)
+    let got = run(var rx, [0x01, 0xDB, 0xC0, 0x02, 0xC0])
+    // The END after the ESC ends a bad frame; the next frame is 02.
+    test.assert_eq(got, [[0 - sliprx.SLIP_RX_BAD_ESCAPE], [0x02]])
+    test.assert_eq(rx.esc_errors, 1)
+    test.assert_eq(rx.dropped, 1)
+    test.assert_eq(rx.frames, 1)
+
+@test
+fn test_drop_reports_a_lone_esc_end() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_DROP)
+    // ESC END with nothing before it is a frame with an error and no bytes.
+    test.assert_eq(run(var rx, [0xDB, 0xC0]), [[0 - sliprx.SLIP_RX_BAD_ESCAPE]])
+
+@test
+fn test_drop_recovers_for_the_next_frame() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_DROP)
+    let got = run(var rx, [0xDB, 0x00, 0xC0, 0x41, 0xDB, 0xDD, 0xC0])
+    test.assert_eq(got, [[0 - sliprx.SLIP_RX_BAD_ESCAPE], [0x41, 0xDB]])
+
+@test
+fn test_drop_accepts_a_good_escape() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_DROP)
+    test.assert_eq(run(var rx, [0xDB, 0xDC, 0xDB, 0xDD, 0xC0]), [[0xC0, 0xDB]])
+    test.assert_eq(rx.esc_errors, 0)
+
+// ── A frame that does not fit ──────────────────────────────────────
+
+// A stream of `n` bytes of 0x55 and an END.
+fn plain(n: Int) -> [Int]
+    var xs: [Int] = []
+    for _i in 0..n
+        list.push(xs, 0x55)
+    list.push(xs, 0xC0)
+    xs
+
+@test
+fn test_a_frame_of_exactly_the_capacity_is_delivered() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    var last = 0
+    for b in plain(slipwire.SLIP_FRAME_MAX)
+        last = sliprx.rx_byte(var rx, b)
+    test.assert_eq(last, sliprx.SLIP_RX_FRAME)
+    test.assert_eq(rx.buf.len(), slipwire.SLIP_FRAME_MAX)
+    test.assert_eq(rx.seen, 0)
+
+@test
+fn test_a_frame_one_byte_over_is_lost_whole() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    var last = 0
+    for b in plain(slipwire.SLIP_FRAME_MAX + 1)
+        last = sliprx.rx_byte(var rx, b)
+    test.assert_eq(last, sliprx.SLIP_RX_OVERFLOW)
+    test.assert_eq(rx.buf.len(), 0)
+    test.assert_eq(rx.dropped, 1)
+    test.assert_eq(rx.frames, 0)
+
+@test
+fn test_seen_counts_the_bytes_that_did_not_fit() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    for b in plain(slipwire.SLIP_FRAME_MAX + 30)
+        if b != 0xC0
+            let _ = sliprx.rx_byte(var rx, b)
+    test.assert_eq(rx.seen, slipwire.SLIP_FRAME_MAX + 30)
+    test.assert_eq(rx.buf.len(), slipwire.SLIP_FRAME_MAX)
+    test.assert_eq(rx.over, true)
+
+@test
+fn test_the_frame_after_an_overflow_starts_clean() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    var events = 0
+    for b in plain(slipwire.SLIP_FRAME_MAX + 5)
+        events = events + sliprx.rx_byte(var rx, b)
+    test.assert_eq(events, sliprx.SLIP_RX_OVERFLOW)
+    test.assert_eq(rx.over, false)
+    test.assert_eq(run(var rx, [0x41, 0x42, 0xC0]), [[0x41, 0x42]])
+
+@test
+fn test_an_overflow_in_a_frame_with_an_escape_error_is_an_overflow() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_DROP)
+    let _ = sliprx.rx_byte(var rx, 0xDB)
+    let _ = sliprx.rx_byte(var rx, 0x00)
+    for _i in 0..slipwire.SLIP_FRAME_MAX + 1
+        let _ = sliprx.rx_byte(var rx, 0x55)
+    test.assert_eq(sliprx.rx_byte(var rx, 0xC0), sliprx.SLIP_RX_OVERFLOW)
+    test.assert_eq(rx.dropped, 1)
+
+@test
+fn test_an_escaped_pair_at_the_capacity_edge() [io]
+    var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+    for _i in 0..slipwire.SLIP_FRAME_MAX - 1
+        let _ = sliprx.rx_byte(var rx, 0x55)
+    // The 1006th byte is an escaped END: it fits.
+    let _ = sliprx.rx_byte(var rx, 0xDB)
+    let _ = sliprx.rx_byte(var rx, 0xDC)
+    test.assert_eq(sliprx.rx_byte(var rx, 0xC0), sliprx.SLIP_RX_FRAME)
+    test.assert_eq(rx.buf[slipwire.SLIP_FRAME_MAX - 1], 0xC0)
+
+// ── The RFC's recv_packet ──────────────────────────────────────────
+
+// RFC 1055's `recv_packet` over a list of bytes, as the RFC writes it:
+// END returns the packet if anything has been received and is dropped
+// otherwise; ESC reads one more byte and maps ESC_END and ESC_ESC, and any
+// other byte is left alone; the byte is stored.  The stream ending ends
+// the loop.  `len` is the buffer the caller gave it.
+fn rfc_recv_packets(stream: [Int], len: Int) -> [[Int]]
+    var out: [[Int]] = []
+    var cur: [Int] = []
+    let n = list.len(stream)
+    // True for the byte an ESC has already read.
+    var taken = false
+    for i in 0..n
+        if taken
+            taken = false
+        else
+            var c = stream[i]
+            var keep = true
+            if c == 0xC0
+                keep = false
+                if list.len(cur) > 0
+                    list.push(out, cur)
+                    cur = []
+            elif c == 0xDB
+                if i + 1 < n
+                    c = stream[i + 1]
+                    taken = true
+                    if c == 0xDC
+                        c = 0xC0
+                    elif c == 0xDD
+                        c = 0xDB
+                else
+                    keep = false
+            if keep and list.len(cur) < len
+                list.push(cur, c)
+    out
+
+// The next number of a small generator.
+fn next(s: Int) -> Int
+    (s * 1103515245 + 12345) & 0x7FFFFFFF
+
+@test
+fn test_the_keep_policy_agrees_with_the_rfc_recv_packet() [io]
+    var s = 11
+    for round in 0..400
+        var stream: [Int] = []
+        s = next(s)
+        let n = (s >> 8) % 120
+        for _i in 0..n
+            s = next(s)
+            // The bytes that matter are common, so that escape errors,
+            // empty frames and doubled ENDs all occur.
+            let k = (s >> 8) % 9
+            if k == 0 or k == 1
+                list.push(stream, 0xC0)
+            elif k == 2 or k == 3
+                list.push(stream, 0xDB)
+            elif k == 4
+                list.push(stream, 0xDC)
+            elif k == 5
+                list.push(stream, 0xDD)
+            else
+                list.push(stream, (s >> 12) & 0xFF)
+        // End the stream with an END so that the last frame is complete in
+        // both.  An ESC left over at the end of the stream is read by the
+        // RFC code as a byte that never comes, which a stream with a final
+        // END does not have.
+        list.push(stream, 0xC0)
+        var rx = sliprx.rx_new(sliprx.SLIP_ESC_KEEP)
+        test.case("stream ${round}")
+        let got = run(var rx, stream)
+        test.assert_eq(got, rfc_recv_packets(stream, slipwire.SLIP_FRAME_MAX))

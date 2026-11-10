@@ -1,0 +1,154 @@
+// slipwire.nv — the SLIP frame of RFC 1055, written into a buffer the
+// caller owns, with no allocation.
+//
+// `[]` THROUGHOUT and `@tier(embedded)` on all of it.  A frame is built
+// from a payload in one pass and appended to a wire buffer, or, for a
+// transmitter that has no buffer, one byte at a time.
+//
+// THE FORMAT, from RFC 1055.  A SLIP frame has no header and no length.
+// The byte END (0xC0) ends it.  Because a payload can hold the value 0xC0
+// itself, a payload byte of 0xC0 is sent as the two bytes ESC ESC_END
+// (0xDB 0xDC), and a payload byte of 0xDB, which would otherwise be read
+// as an escape, is sent as ESC ESC_ESC (0xDB 0xDD).  Every other byte is
+// sent as it is.  So:
+//
+//   payload   01 C0 02 DB 03
+//   on wire   C0 01 DB DC 02 DB DD 03 C0     (with the leading END)
+//
+// THE LEADING END is the option of the RFC's section on the algorithm:
+// a sender that starts a frame with END makes a receiver discard whatever
+// line noise it held, because the noise ends as a short frame of its own.
+// `encode` writes it when `lead` is true.  A receiver treats an END that
+// follows an END as the end of an empty frame and ignores it
+// (`sliprx.rx_byte`), so the byte costs one byte on the wire and nothing
+// else.
+//
+// WHAT A FRAME MAY BE.  RFC 1055 sets no maximum.  The Berkeley UNIX
+// driver it describes used 1006 bytes, counting the IP and TCP headers,
+// and this package uses that number: a payload of at most
+// `SLIP_FRAME_MAX` bytes.  The worst case on the wire is every byte
+// escaped, which doubles the payload and adds the two ENDs, so a wire
+// buffer of `SLIP_WIRE_MAX` bytes holds any one frame.
+//
+// This module writes bytes and nothing else.  Which IP packet is inside,
+// and what to do with a link that goes quiet, are the caller's.  RFC 1144
+// (compressed headers, CSLIP) is not here.
+
+// The byte that ends a frame: 0xC0.
+pub const SLIP_END = 0xC0
+// The byte that starts an escape: 0xDB.
+pub const SLIP_ESC = 0xDB
+// The byte after ESC that stands for END in a payload: 0xDC.
+pub const SLIP_ESC_END = 0xDC
+// The byte after ESC that stands for ESC in a payload: 0xDD.
+pub const SLIP_ESC_ESC = 0xDD
+
+// The largest payload of one frame, in bytes: 1006, the size of the
+// Berkeley UNIX driver that RFC 1055 describes.
+pub const SLIP_FRAME_MAX = 1006
+// The most bytes one frame takes on the wire: every payload byte
+// escaped, and an END at each end.
+pub const SLIP_WIRE_MAX = 2014
+
+// A buffer for one payload: the type `encode` takes and the deframer
+// answers in.
+pub alias SlipFrame = Vec[u8; SLIP_FRAME_MAX]
+// A buffer for the bytes of the wire.
+pub alias SlipWire = Vec[u8; SLIP_WIRE_MAX]
+
+// The first wire byte for payload byte `b`: `b` itself, or ESC when `b`
+// is END or ESC.
+//
+// A transmitter that writes to a UART a byte at a time sends this byte,
+// and then `tail_byte` when that answers 0 or more.
+//
+// ```novo
+// use slipwire
+//
+// fn main() [io]
+//     println("${slipwire.head_byte(0x41)} ${slipwire.head_byte(0xC0)} ${slipwire.head_byte(0xDB)}")   // 65 219 219
+// ```
+pub @tier(embedded)
+@no_alloc
+fn head_byte(b: Int) -> Int []
+    let v = b & 0xFF
+    if v == SLIP_END or v == SLIP_ESC
+        return SLIP_ESC
+    v
+
+// The second wire byte for payload byte `b`: ESC_END for END, ESC_ESC
+// for ESC, and -1 for every other byte, which takes one wire byte.
+//
+// ```novo
+// use slipwire
+//
+// fn main() [io]
+//     println("${slipwire.tail_byte(0x41)} ${slipwire.tail_byte(0xC0)} ${slipwire.tail_byte(0xDB)}")   // -1 220 221
+// ```
+pub @tier(embedded)
+@no_alloc
+fn tail_byte(b: Int) -> Int []
+    let v = b & 0xFF
+    if v == SLIP_END
+        return SLIP_ESC_END
+    if v == SLIP_ESC
+        return SLIP_ESC_ESC
+    -1
+
+// How many bytes `frame` takes on the wire: one for each payload byte,
+// one more for each END or ESC among them, the closing END, and the
+// leading END when `lead` is true.
+//
+// ```novo
+// use slipwire
+//
+// fn main() [io]
+//     var f: slipwire.SlipFrame = Vec.new()
+//     for b in [0x01, 0xC0, 0x02, 0xDB, 0x03]
+//         let _ = f.push(b as u8)
+//     println("${slipwire.wire_len(var f, false)} ${slipwire.wire_len(var f, true)}")   // 8 9
+// ```
+pub @tier(embedded)
+@no_alloc
+fn wire_len(var frame: SlipFrame, lead: Bool) -> Int []
+    var n = 1
+    if lead
+        n = 2
+    for i in 0..frame.len()
+        n = n + 1
+        if tail_byte(frame[i] as Int) >= 0
+            n = n + 1
+    n
+
+// Append `frame` to `out` as one SLIP frame, with a leading END when
+// `lead` is true, and answer whether it fitted.
+//
+// A frame that does not fit leaves `out` as it was.  Frames can be
+// appended one after another to the same buffer.
+//
+// ```novo
+// use slipwire
+//
+// fn main() [io]
+//     var f: slipwire.SlipFrame = Vec.new()
+//     for b in [0x01, 0xC0, 0x02, 0xDB, 0x03]
+//         let _ = f.push(b as u8)
+//     var w: slipwire.SlipWire = Vec.new()
+//     let ok = slipwire.encode(var f, var w, true)
+//     println("${ok} ${w.len()} ${w[0]} ${w[2]} ${w[3]} ${w[8]}")   // true 9 192 219 220 192
+// ```
+pub @tier(embedded)
+@no_alloc
+fn encode(var frame: SlipFrame, var out: SlipWire, lead: Bool) -> Bool []
+    if out.len() + wire_len(var frame, lead) > SLIP_WIRE_MAX
+        return false
+    if lead
+        let _ = out.push(SLIP_END as u8)
+    for i in 0..frame.len()
+        let b = frame[i] as Int
+        let _ = out.push(head_byte(b) as u8)
+        let t = tail_byte(b)
+        if t >= 0
+            let _ = out.push(t as u8)
+    let _ = out.push(SLIP_END as u8)
+    true

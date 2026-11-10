@@ -1,0 +1,196 @@
+// tests/embedded_probe.nv — this package's device claim, as a program
+// that either builds for a Cortex-M or does not.
+//
+// THE CONSUMER IS A SLIP LINK over a UART: a board that carries IP
+// packets to a host over a serial cable, the way a bring-up board with
+// no network hardware does, with no heap.  The program does what such a
+// board does.  It checks the framing against byte strings worked out from
+// RFC 1055, prints its verdict, and then serves the link: it reads the
+// UART a byte at a time, hands each byte to the deframer, and sends every
+// frame it receives back to the host, framed again.  The sender needs no
+// wire buffer: it writes each byte the moment `head_byte` and `tail_byte`
+// say what it is.
+//
+// What the self-test checks, with the number of checks each adds:
+//
+//   - the payload 01 C0 02 DB 03 framed with the leading END as
+//     C0 01 DB DC 02 DB DD 03 C0, nine bytes (3)
+//   - the same nine bytes deframed back to the five-byte payload (3)
+//   - an ESC followed by a stray byte, under both escape-error policies (3)
+//   - a frame of 1007 bytes lost whole, and the frame after it delivered (3)
+//   - all 256 byte values sent and received (2)
+//
+// The score is the sum, and a device that disagrees with the host prints
+// how many it lost.  The buffers are a payload of 1006 bytes, a wire
+// buffer of 2014 and a receiver of 1006 and some counters, all in the
+// frame; nothing is allocated.
+//
+// The verdict goes out on the same UART as the link.  It ends with an
+// END, so a host that is already listening for SLIP reads the text as a
+// short frame of its own and drops it, which is what the leading END of
+// RFC 1055 is for.
+
+use std.str
+use slipwire
+use sliprx
+
+// The test payload: 01 C0 02 DB 03.
+@tier(embedded)
+@no_alloc
+fn sample(var f: SlipFrame) []
+    f.clear()
+    let _ = f.push(0x01)
+    let _ = f.push(0xC0)
+    let _ = f.push(0x02)
+    let _ = f.push(0xDB)
+    let _ = f.push(0x03)
+
+// Feed the wire bytes of a buffer to a receiver and answer the last
+// event it gave.
+@tier(embedded)
+@no_alloc
+fn feed(var rx: SlipRx, var w: SlipWire) -> Int []
+    var last = SLIP_RX_NONE
+    for i in 0..w.len()
+        let ev = sliprx.rx_byte(var rx, w[i] as Int)
+        if ev != SLIP_RX_NONE
+            last = ev
+    last
+
+// The worked example framed: three checks.
+@tier(embedded)
+@no_alloc
+fn encode_score() -> Int []
+    var n = 0
+    var f: SlipFrame = Vec.new()
+    sample(var f)
+    var w: SlipWire = Vec.new()
+    if slipwire.encode(var f, var w, true) and w.len() == 9
+        n = n + 1
+    if w[0] == 0xC0 and w[1] == 0x01 and w[2] == 0xDB and w[3] == 0xDC and w[4] == 0x02
+        n = n + 1
+    if w[5] == 0xDB and w[6] == 0xDD and w[7] == 0x03 and w[8] == 0xC0
+        n = n + 1
+    n
+
+// The same bytes deframed: three checks.
+@tier(embedded)
+@no_alloc
+fn decode_score() -> Int []
+    var n = 0
+    var f: SlipFrame = Vec.new()
+    sample(var f)
+    var w: SlipWire = Vec.new()
+    let _ = slipwire.encode(var f, var w, true)
+    var rx = sliprx.rx_new(SLIP_ESC_KEEP)
+    if feed(var rx, var w) == SLIP_RX_FRAME
+        n = n + 1
+    if rx.buf.len() == 5 and rx.buf[1] == 0xC0 and rx.buf[3] == 0xDB
+        n = n + 1
+    if rx.frames == 1 and rx.dropped == 0
+        n = n + 1
+    n
+
+// An escape error under each policy: three checks.
+@tier(embedded)
+@no_alloc
+fn escape_score() -> Int []
+    var n = 0
+    var keep = sliprx.rx_new(SLIP_ESC_KEEP)
+    let _ = sliprx.rx_byte(var keep, 0x01)
+    let _ = sliprx.rx_byte(var keep, 0xDB)
+    let _ = sliprx.rx_byte(var keep, 0x41)
+    if sliprx.rx_byte(var keep, 0xC0) == SLIP_RX_FRAME and keep.buf.len() == 2 and keep.buf[1] == 0x41
+        n = n + 1
+    var drop = sliprx.rx_new(SLIP_ESC_DROP)
+    let _ = sliprx.rx_byte(var drop, 0x01)
+    let _ = sliprx.rx_byte(var drop, 0xDB)
+    let _ = sliprx.rx_byte(var drop, 0x41)
+    if sliprx.rx_byte(var drop, 0xC0) == SLIP_RX_BAD_ESCAPE
+        n = n + 1
+    if keep.esc_errors == 1 and drop.esc_errors == 1 and drop.dropped == 1
+        n = n + 1
+    n
+
+// A frame one byte too long, then a good one: three checks.
+@tier(embedded)
+@no_alloc
+fn overflow_score() -> Int []
+    var n = 0
+    var rx = sliprx.rx_new(SLIP_ESC_KEEP)
+    for _i in 0..SLIP_FRAME_MAX + 1
+        let _ = sliprx.rx_byte(var rx, 0x55)
+    if sliprx.rx_byte(var rx, 0xC0) == SLIP_RX_OVERFLOW
+        n = n + 1
+    if sliprx.rx_byte(var rx, 0x42) == SLIP_RX_NONE and sliprx.rx_byte(var rx, 0xC0) == SLIP_RX_FRAME
+        n = n + 1
+    if rx.buf.len() == 1 and rx.buf[0] == 0x42 and rx.dropped == 1
+        n = n + 1
+    n
+
+// Every byte value sent and received: two checks.
+@tier(embedded)
+@no_alloc
+fn all_bytes_score() -> Int []
+    var n = 0
+    var f: SlipFrame = Vec.new()
+    for b in 0..256
+        let _ = f.push(b as u8)
+    var w: SlipWire = Vec.new()
+    let ok = slipwire.encode(var f, var w, true)
+    var rx = sliprx.rx_new(SLIP_ESC_KEEP)
+    if ok and w.len() == 260 and feed(var rx, var w) == SLIP_RX_FRAME
+        n = n + 1
+    var same = rx.buf.len() == 256
+    for i in 0..256
+        if i < rx.buf.len() and rx.buf[i] != (i as u8)
+            same = false
+    if same
+        n = n + 1
+    n
+
+// Every answer this probe checks, folded into one number so a single
+// comparison decides the run.
+@tier(embedded)
+fn score() -> Int []
+    encode_score() + decode_score() + escape_score() + overflow_score() + all_bytes_score()
+
+// Send one frame on the UART, a byte at a time, with no wire buffer: an
+// END, each payload byte as `head_byte` and `tail_byte` say, an END.
+@tier(rt)
+fn send_frame(var f: SlipFrame) [hw]
+    hal.uart.write_byte(SLIP_END)
+    for i in 0..f.len()
+        let b = f[i] as Int
+        hal.uart.write_byte(slipwire.head_byte(b))
+        let t = slipwire.tail_byte(b)
+        if t >= 0
+            hal.uart.write_byte(t)
+    hal.uart.write_byte(SLIP_END)
+
+// Read what the UART has, a byte at a time, and send every frame back.
+@tier(rt)
+fn serve(var rx: SlipRx) [hw]
+    let b = hal.uart.try_read_byte()
+    if b >= 0
+        if sliprx.rx_byte(var rx, b) == SLIP_RX_FRAME
+            send_frame(var rx.buf)
+
+@tier(rt)
+fn main() [hw]
+    bsp.board.init()
+    // 14 is the number of checks in `score`.  The count is printed on a
+    // failure rather than only compared, so a device that disagrees with
+    // the host says how many it lost.
+    let n = score()
+    if n == 14
+        hal.uart.write("PASS: slip-embedded\n")
+    else
+        hal.uart.write("FAIL: slip-embedded score=")
+        hal.uart.write(str.from_int(n))
+        hal.uart.write("\n")
+    hal.uart.write_byte(SLIP_END)
+    var rx = sliprx.rx_new(SLIP_ESC_KEEP)
+    loop
+        serve(var rx)
+        hal.timer.delay_ms(1)
