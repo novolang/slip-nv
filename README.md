@@ -49,6 +49,7 @@ use sliprx
 use slipwire
 
 fn main() [io]
+    // The five bytes fit the buffer.
     var packet: slipwire.SlipFrame = Vec.new()
     for b in [0x01, 0xC0, 0x02, 0xDB, 0x03]
         let _ = packet.push(b as u8)

@@ -5,6 +5,12 @@ All notable changes to slip-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1
+
+### Changed
+
+- The README program says in a comment why it drops the `Result` of `push`: the five bytes fit the buffer.  No signature of the package changed.
+
 ## 0.1.0
 
 The first release.

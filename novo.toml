@@ -1,6 +1,6 @@
 [package]
 name        = "slip-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "SLIP framing for novo-lang, RFC 1055: a payload written into a caller's buffer with END and ESC escaped, and a deframer that takes one byte at a time into a fixed buffer, with the escape-error behaviour of the RFC's reference code and a stated rule for a frame that does not fit. No allocation and no UART of its own."
 license     = "Apache-2.0"
 stability   = "experimental"
